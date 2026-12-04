@@ -25,6 +25,7 @@ DAMP_MU = []
 DAMP_SD = []
 DAMP_W = []
 GBM_MODELS = []     # [(base_logit, lr, [tree, ...]), ...]; tree = flat node lists
+LOG_DRIFT_B = 0.0   # drift-intercept slope for the logistic model
 BLEND = {"log": 0.2, "ridge": 0.4, "damp": 0.1, "gbm": 0.3}
 CAL = [0.0, 1.0, 0.0]  # calibration: sigmoid(a + b*z + c*z^2)
 KIND_SD = 0.045
@@ -329,7 +330,7 @@ def breakout_probs(rows):
         x = [f.get(k, 0.0) for k in FEATS]
         xs = [(x[j] - STD_MU[j]) / STD_SD[j] for j in range(len(FEATS))]
         z = 0.0
-        z += BLEND.get("log", 0.0) * linear_z(LOG_W, xs)
+        z += BLEND.get("log", 0.0) * (linear_z(LOG_W, xs) + LOG_DRIFT_B * f.get("drift", 0.0))
         # growth ridge -> probability via residual spread
         pred = linear_z(RIDGE_W, xs)
         mu, sd = RIDGE_BUCKETS[-1][1], RIDGE_BUCKETS[-1][2]

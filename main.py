@@ -389,7 +389,14 @@ def poisson_binomial(ps, cap=20):
 
 
 def choose_list(ranked, drift):
-    """ranked: [(id, p), ...] sorted by p desc. Returns the pick list."""
+    """ranked: [(id, p), ...] sorted by p desc. Returns the pick list.
+
+    For each candidate length k, the expected points are computed exactly:
+    pick-hit subsets are grouped by hit count with a prob-weighted CDF of
+    earned discount weight, combined with a Poisson-binomial count of
+    breakouts among the non-picks, conditioned on each week kind's breakout
+    range under the drift-based kind posterior.
+    """
     post = kind_posterior(drift)
     ids = [r[0] for r in ranked]
     ps = [r[1] for r in ranked]
@@ -399,7 +406,7 @@ def choose_list(ranked, drift):
     for k in range(0, min(10, n) + 1):
         picks_p = ps[:k]
         xdist = poisson_binomial(ps[k:], cap=20)
-        subsets = []
+        by_hits = {}
         for mask in range(1 << k):
             prob = 1.0
             earned = 0.0
@@ -411,7 +418,21 @@ def choose_list(ranked, drift):
                     hits += 1
                 else:
                     prob *= 1.0 - picks_p[i]
-            subsets.append((prob, earned, hits))
+            by_hits.setdefault(hits, []).append((earned, prob))
+        cdf = {}
+        ph_of = {}
+        for h, lst in by_hits.items():
+            lst.sort()
+            suf = [0.0] * (len(lst) + 1)
+            for i in range(len(lst) - 1, -1, -1):
+                suf[i] = suf[i + 1] + lst[i][1]
+            cdf[h] = ([e for e, _ in lst], suf)
+            ph_of[h] = suf[0]
+
+        def prob_ge(h, thr):
+            es, suf = cdf[h]
+            return suf[bisect.bisect_left(es, thr)]
+
         ep = 0.0
         for kind, pk in post.items():
             if pk <= 0.0:
@@ -422,15 +443,22 @@ def choose_list(ranked, drift):
             lo, hi = KIND_RANGES[kind]
             denom_w = 0.0
             numer = 0.0
-            for prob, earned, hits in subsets:
+            for h, ph in ph_of.items():
                 for x in range(21):
-                    t = hits + x
+                    t = h + x
                     if t < lo or t > hi:
                         continue
-                    wgt = prob * xdist[x]
+                    wgt = ph * xdist[x]
                     denom_w += wgt
-                    s = earned / S[max(k, min(t, 10))] if k > 0 else 0.0
-                    numer += wgt * 6.0 * ((s >= 0.2) + (s >= 0.4) + (s >= 0.6))
+                    if k == 0 or ph <= 0.0:
+                        continue
+                    den = S[max(k, min(t, 10))]
+                    pts = 6.0 * (
+                        prob_ge(h, 0.2 * den)
+                        + prob_ge(h, 0.4 * den)
+                        + prob_ge(h, 0.6 * den)
+                    ) / ph
+                    numer += wgt * pts
             if denom_w > 1e-12:
                 ep += pk * (numer / denom_w)
         if ep > best_ep:

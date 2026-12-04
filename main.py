@@ -142,6 +142,8 @@ def as_float(value, default=0.0):
 
 def daily_series(game):
     raw = game.get("daily_visits") or []
+    if not isinstance(raw, list):
+        raw = []
     d = []
     for x in raw:
         v = as_float(x, 0.0)
@@ -194,8 +196,8 @@ def eligible_drift(games, drift):
 
 def game_features(game, drift, edrift, eq75):
     h, age = daily_series(game)
-    visits = as_float(game.get("visits"), 0.0)
-    fav_n = as_float(game.get("favorites"), 0.0)
+    visits = max(as_float(game.get("visits"), 0.0), 0.0)
+    fav_n = max(as_float(game.get("favorites"), 0.0), 0.0)
     sess_raw = game.get("avg_session_min", 10.0)
     sess = as_float(sess_raw, 10.0) if sess_raw else 10.0
     nh = len(h)
@@ -335,15 +337,13 @@ def breakout_prob(f):
 
 
 def empty_posterior(drift):
-    posts = {}
-    total = 0.0
+    log_posts = {}
     for kind, (mu, sd, prior) in KIND_STATS.items():
-        lik = math.exp(-0.5 * ((drift - mu) / sd) ** 2) / sd
-        posts[kind] = prior * lik
-        total += posts[kind]
-    if total <= 0:
-        return 0.0
-    return posts["empty"] / total
+        log_posts[kind] = (math.log(prior) - math.log(sd)
+                           - 0.5 * ((drift - mu) / sd) ** 2)
+    top = max(log_posts.values())
+    posts = {k: math.exp(v - top) for k, v in log_posts.items()}
+    return posts["empty"] / sum(posts.values())
 
 
 def choose_length(probs, q_empty):
@@ -451,7 +451,10 @@ def solve_snapshot(snapshot):
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        pass
     try:
         names = sorted(os.listdir(in_dir))
     except OSError:

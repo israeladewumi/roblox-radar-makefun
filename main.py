@@ -110,3 +110,110 @@ def winsorize(h):
             cap = 3.0 * statistics.median(h[max(0, t - 3):t]) + 30.0
             w.append(min(x, cap))
     return w
+
+
+def as_float(value, default=0.0):
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def daily_series(game):
+    raw = game.get("daily_visits") or []
+    d = []
+    for x in raw:
+        v = as_float(x, 0.0)
+        d.append(v if v > 0 else 0.0)
+    try:
+        age = int(game.get("days_since_release") or len(d))
+    except (TypeError, ValueError):
+        age = len(d)
+    if age < 1:
+        age = 1
+    if len(d) == 14 and age < 14:
+        d = d[14 - age:]
+    return d, age
+
+
+def platform_drift(games):
+    established = []
+    slopes = []
+    for g in games:
+        raw = g.get("daily_visits") or []
+        if len(raw) >= 4:
+            d = [max(as_float(x, 0.0), 0.0) for x in raw]
+            s = slope_log(d)
+            slopes.append(s)
+            if as_float(g.get("visits"), 0.0) >= 25000:
+                established.append(s)
+    if len(established) >= 5:
+        return statistics.median(established)
+    if slopes:
+        return statistics.median(slopes)
+    return 0.0
+
+
+def eligible_drift(games, drift):
+    slopes = []
+    for g in games:
+        if as_float(g.get("visits"), 0.0) < 25000:
+            h, _age = daily_series(g)
+            if len(h) >= 5:
+                slopes.append(slope_log(winsorize(h)))
+    if not slopes:
+        return drift, drift
+    slopes.sort()
+    return slopes[len(slopes) // 2], slopes[min(len(slopes) - 1, int(0.75 * len(slopes)))]
+
+
+def game_features(game, drift, edrift, eq75):
+    h, age = daily_series(game)
+    visits = as_float(game.get("visits"), 0.0)
+    fav_n = as_float(game.get("favorites"), 0.0)
+    sess_raw = game.get("avg_session_min", 10.0)
+    sess = as_float(sess_raw, 10.0) if sess_raw else 10.0
+    nh = len(h)
+    need = max(100000.0 - visits, 1.0)
+    need_day = need / 30.0
+    w = winsorize(h) if nh else [0.0]
+    l3 = mean(w[-3:]) if nh else 0.0
+    b = slope_log(w) if nh >= 2 else 0.0
+    b6 = slope_log(w[-6:]) if nh >= 3 else b
+    b3 = slope_log(w[-3:]) if nh >= 3 else b
+    b_s = drift + (b - drift) * shrink_sxx(nh)
+    b6_s = drift + (b6 - drift) * shrink_sxx(min(nh, 6))
+    b3_s = drift + (b3 - drift) * shrink_sxx(min(nh, 3))
+    if nh >= 6:
+        r = math.log((mean(w[-3:]) + 1.0) / (mean(w[-6:-3]) + 1.0))
+    elif nh >= 2:
+        r = b_s * 3.0
+    else:
+        r = 0.0
+    jump = 0.0
+    for t in range(1, nh):
+        prev = h[max(0, t - 3):t]
+        jump = max(jump, math.log((h[t] + 1.0) / (statistics.median(prev) + 1.0)))
+    jpen = max(0.0, jump - 1.05)
+    total = sum(h)
+    spike_share = (max(h) / total) if (nh >= 6 and total > 0) else 0.0
+    base_med = statistics.median(w)
+    f = {
+        "nh": nh, "age": age, "visits": visits, "need": need,
+        "l3": l3, "base_med": base_med,
+        "ll3": max(-6.0, min(2.0, math.log((l3 + 1.0) / need_day))),
+        "lb": max(-6.0, min(2.0, math.log((base_med + 1.0) / need_day))),
+        "b_s": b_s, "b6_s": b6_s, "b3_s": b3_s,
+        "fade": max(0.0, b_s - b3_s),
+        "r": max(-2.0, min(2.0, r)),
+        "jpen": jpen, "jpen2": jpen * jpen,
+        "spen": max(0.0, spike_share - 0.30),
+        "lfav": math.log((fav_n + 15.0) / (visits + 300.0)),
+        "lsess": math.log(max(sess, 0.5)),
+        "ageh": max(0.0, math.log(age / 55.0)) if age > 55 else 0.0,
+        "launch": 1.0 if age <= 2 else 0.0,
+        "young": 1.0 if age <= 4 else 0.0,
+        "drift": drift, "edrift": edrift, "eq75": eq75,
+    }
+    return f

@@ -16,7 +16,9 @@ Method, fitted on the 12 public practice snapshots:
     mixed by a fitted sustain probability;
   * one-day spike traps are projected from their pre-spike base;
   * the projection feeds a regularised logistic model blended with a
-    direct feature logistic model, plus a small late-riser floor;
+    direct feature logistic model, plus a small late-riser floor; games
+    with at most five days of history use a dedicated launch submodel
+    (level, staying power and drift separate launch growers from faders);
   * list length maximises the exact expected bounty points under the
     fitted probabilities, with an empty-week posterior from the drift.
 Standard library only; fully deterministic.
@@ -30,7 +32,7 @@ import statistics
 # --------------------------------------------------------------------------
 # Fitted constants (leave-one-snapshot-out validated on the practice set)
 # --------------------------------------------------------------------------
-BLEND_MECH = 0.6
+BLEND_MECH = 0.75
 # projection: ad, bd, logH0, h1, h2, e0, e1, e2, yw, kex
 THETA = (1.0325, 0.0018125, 3.04758872, 0.5825, -0.215625,
          0.0453125, 0.0534375, 0.0290625, 0.58125, 3.875)
@@ -54,6 +56,12 @@ LATE = (-5.25, 0.675, -1.75, 0.48125)
 W_PURE = (-1.8646, 1.1489, 1.6369, 0.6308, 0.2651, 0.2765, 0.4993,
           0.4227, -0.4787, -0.8047, -0.4423, 0.2062, 0.3112, 1.3985,
           0.0192, -0.0231, 1.0021, 0.0227, -0.1892, 0.3292)
+# launch submodel (games with at most 5 days of history) on [1, ll3,
+# hi-level hinge, low-level hinge, zfav, zsess, drift20, bs5, b3s5, jpen,
+# edrift20, ll3xdrift, stayxdrift]
+W_LAUNCH = (-2.2414, 0.3267, -0.0775, -0.7173, 0.44, 0.496, 0.5032,
+            0.6026, 0.2746, -0.0005, 0.3869, -0.6233, 0.5352)
+LAUNCH_MAX_NH = 5
 # week-kind drift (mean, sd) and hidden-set priors
 KIND_STATS = {
     "quiet": (-0.008082504927365633, 0.003652047126443509, 6.0 / 17.0),
@@ -271,9 +279,21 @@ def mech_prob(f, x, zfav, zsess):
     return sigmoid(dot(W_MECH, xs))
 
 
+def launch_prob(f, zfav, zsess):
+    drift20 = f["drift"] * 20.0
+    xs = (1.0, f["ll3"], max(0.0, f["ll3"] + 0.5),
+          max(0.0, -f["ll3"] - 1.2), zfav, zsess, drift20,
+          f["b_s"] * 5.0, f["b3_s"] * 5.0, f["jpen"],
+          f["edrift"] * 20.0, f["ll3"] * drift20,
+          (zfav + zsess) * f["drift"] * 10.0)
+    return sigmoid(dot(W_LAUNCH, xs))
+
+
 def breakout_prob(f):
     zfav = (f["lfav"] - ZF[0]) / ZF[1]
     zsess = (f["lsess"] - ZS[0]) / ZS[1]
+    if f["nh"] <= LAUNCH_MAX_NH:
+        return launch_prob(f, zfav, zsess)
     x_a, s = project_x(f, stall=False)
     x_b, _s = project_x(f, stall=True)
     p_a = mech_prob(f, x_a, zfav, zsess)

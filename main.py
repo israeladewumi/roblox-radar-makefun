@@ -296,3 +296,119 @@ def breakout_prob(f):
                f["young"] * f["b_s"] * 5.0)
     p_pure = sigmoid(dot(W_PURE, xs_pure))
     return BLEND_MECH * p_mech + (1.0 - BLEND_MECH) * p_pure
+
+
+def empty_posterior(drift):
+    posts = {}
+    total = 0.0
+    for kind, (mu, sd, prior) in KIND_STATS.items():
+        lik = math.exp(-0.5 * ((drift - mu) / sd) ** 2) / sd
+        posts[kind] = prior * lik
+        total += posts[kind]
+    if total <= 0:
+        return 0.0
+    return posts["empty"] / total
+
+
+def choose_length(probs, q_empty):
+    if not probs:
+        return 0
+    rng = random.Random(SIM_SEED)
+    draw = rng.random
+    top_w = RANK_W
+    n_top = min(10, len(probs))
+    tcounts = []
+    prefixes = []
+    for _ in range(SIM_DRAWS):
+        tcount = 0
+        gain = 0.0
+        prefix = [0.0]
+        for i, p in enumerate(probs):
+            if draw() < p:
+                tcount += 1
+                if i < n_top:
+                    gain += top_w[i]
+            if i < n_top:
+                prefix.append(gain)
+        tcounts.append(tcount)
+        prefixes.append(prefix)
+    best_len = 0
+    best_val = q_empty * 5.0
+    nz = [k for k in range(SIM_DRAWS) if tcounts[k] >= 1]
+    if not nz:
+        return 0
+    for length in range(1, 11):
+        total = 0.0
+        for k in nz:
+            tc = tcounts[k]
+            n = length if length >= tc else (tc if tc <= 10 else 10)
+            score = prefixes[k][length] / IDEAL[n]
+            total += 6.0 * ((score >= 0.2) + (score >= 0.4) + (score >= 0.6)) / 3.0
+        val = (1.0 - q_empty) * total / len(nz)
+        if val > best_val + 1e-12:
+            best_val = val
+            best_len = length
+    return best_len
+
+
+def solve_snapshot(snapshot):
+    games = snapshot.get("games") if isinstance(snapshot, dict) else None
+    if not isinstance(games, list):
+        return []
+    drift = platform_drift(games)
+    edrift, eq75 = eligible_drift(games, drift)
+    scored = []
+    seen = set()
+    for g in games:
+        if not isinstance(g, dict):
+            continue
+        gid = g.get("id")
+        if not isinstance(gid, str) or gid in seen:
+            continue
+        seen.add(gid)
+        if as_float(g.get("visits"), 25000.0) >= 25000:
+            continue
+        f = game_features(g, drift, edrift, eq75)
+        scored.append((gid, breakout_prob(f)))
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    probs = [p for _gid, p in scored]
+    length = choose_length(probs, empty_posterior(drift))
+    picks = [gid for gid, _p in scored[:length]]
+    # final validation: unique, eligible, at most 10
+    eligible = {gid for gid, _p in scored}
+    out = []
+    used = set()
+    for gid in picks:
+        if gid in eligible and gid not in used and len(out) < 10:
+            out.append(gid)
+            used.add(gid)
+    return out
+
+
+def main():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        names = sorted(os.listdir(in_dir))
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".in"):
+            continue
+        in_path = os.path.join(in_dir, name)
+        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        picks = []
+        try:
+            with open(in_path, "rb") as fh:
+                snapshot = json.loads(fh.read().decode("utf-8-sig"))
+            picks = solve_snapshot(snapshot)
+        except Exception:
+            picks = []
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ranked": picks}, separators=(",", ":")))
+            fh.write("\n")
+
+
+if __name__ == "__main__":
+    main()

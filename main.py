@@ -1,480 +1,524 @@
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads each snapshot from the input directory (default /input, override with
-MAKEFUN_INPUT_DIR) and writes a ranked shortlist of at most 10 game ids to
-the matching file in the output directory (default /output, override with
-MAKEFUN_OUTPUT_DIR).  A game is eligible below 25,000 visits and breaks out
-when its visits reach 100,000 within the following 30 days.
+Reads each snapshot in the input directory and writes a ranked shortlist of
+game ids (at most 10) most likely to pass 100,000 visits within 30 days.
 
-Method, fitted on the 12 public practice snapshots:
-  * platform drift from established games scales every forecast and
-    identifies the kind of week (viral / normal / quiet / nothing broke out);
-  * each eligible game gets a mechanistic 30-day projection from a
-    spike-robust recent level and a shrunk log-linear growth slope, with
-    momentum decaying toward the drift at a rate set by staying power
-    (favorites share and session length), under two paths (sustain/stall)
-    mixed by a fitted sustain probability;
-  * one-day spike traps are projected from their pre-spike base;
-  * the projection feeds a regularised logistic model blended with a
-    direct feature logistic model, plus a small late-riser floor; games
-    with at most five days of history use a dedicated launch submodel
-    (level, staying power and drift separate launch growers from faders);
-  * list length maximises the exact expected bounty points under the
-    fitted probabilities, with an empty-week posterior from the drift.
-Standard library only; fully deterministic.
+Method: platform-drift week-kind posterior, spike-resistant per-game
+features with a two-path 30-day projection, a calibrated blend of logistic
+and ridge models (dedicated launch submodel), and an expected-points list
+policy under the bounty scoring formula. Deterministic; stdlib only.
 """
 
 import json
 import math
 import os
-import statistics
+import sys
+
+LOG100K = math.log(100000.0)
+ELIGIBLE_MAX = 25000
+BREAKOUT_MIN = 100000
+
 
 # --------------------------------------------------------------------------
-# Fitted constants (leave-one-snapshot-out validated on the practice set)
+# small numeric helpers
 # --------------------------------------------------------------------------
-BLEND_MECH = 0.75
-# projection: ad, bd, logH0, h1, h2, e0, e1, e2, yw, kex
-THETA = (1.0325, 0.0018125, 3.04758872, 0.5825, -0.215625,
-         0.0453125, 0.0534375, 0.0290625, 0.58125, 3.875)
-ZF = (-3.0749256980956763, 0.5032539492329287)   # log-favorites mean, sd
-ZS = (2.459892476786995, 0.6200913324377849)     # log-session mean, sd
-# logistic weights on [1, xproj, zfav, zsess, jpen, jpen2, ageh, launch,
-# young, drift20, ll3, spen, launchX, youngX, xDrift, fade5, b6s5,
-# edrift20, eq7520]
-W_MECH = (-1.9996152271453522, 1.2019685795979373, 0.3445753799314863,
-          0.2267531460378094, -0.1465063139984455, -0.27054175091960647,
-          -0.17712365116169831, -0.04911669301264282,
-          -0.00017890968316944955, 0.22502588162801607,
-          0.1818670791494519, -0.00859026765918413, 0.07892591616740693,
-          -0.09882593620376265, -0.3071603669301159, 0.31503827639096227,
-          0.1990185445036773, 0.16273850256103067, 0.2911836751119981)
-# sustain-probability weights on [1, s, drift20, nhfrac, bs5, ll3, hi]
-Q_SUSTAIN = (1.4625, 1.05, 0.68125, 1.9625, 0.68125, -0.3875, -0.375)
-# stall path: excess scale, excess shift, log half-life
-SPAR = (0.3875, -0.03375, 2.16675947)
-# late-riser floor on [1, drift20, ageh, ll3]
-LATE = (-5.25, 0.675, -1.75, 0.48125)
-# direct logistic weights on [1, ll3, bs5, b6s5, b3s5, r, zfav, zsess,
-# jpen, jpen2, ageh, launch, young, drift20, lb, spen, fade5, ll3xbs,
-# launchLl3, youngBs]
-W_PURE = (-1.8646163316233821, 1.1489228168117778, 1.6369106609142825,
-          0.6307702631644654, 0.26510619210803615, 0.2764605083757456,
-          0.4992570677606018, 0.42267395942816494, -0.4787081225842237,
-          -0.8047316871730407, -0.4423364607987701, 0.20622921767427316,
-          0.3112447781647604, 1.3985474101480135, 0.0191541519787259,
-          -0.023115394916754885, 1.0020993364258086,
-          0.02272499098241301, -0.18918950207755847,
-          0.32920387455364825)
-# launch submodel (games with at most 5 days of history) on [1, ll3,
-# hi-level hinge, low-level hinge, zfav, zsess, drift20, bs5, b3s5, jpen,
-# edrift20, ll3xdrift, stayxdrift]
-W_LAUNCH = (-2.2414448470848294, 0.32671628684446763,
-            -0.07751004882066996, -0.717277075792606, 0.4399997240653669,
-            0.496010035607074, 0.5031810149373763, 0.6025902272019131,
-            0.2746102133207848, -0.0005132920834525304,
-            0.38690424926524336, -0.6232845217344053,
-            0.535234698511798)
-LAUNCH_MAX_NH = 5
-# week-kind drift (mean, sd) and hidden-set priors
-KIND_STATS = {
-    "quiet": (-0.008082504927365633, 0.003652047126443509, 6.0 / 17.0),
-    "normal": (0.000999234346683632, 0.0035, 3.0 / 17.0),
-    "viral": (0.026521082380330244, 0.0035, 6.0 / 17.0),
-    "empty": (-0.023163447007112037, 0.0035, 2.0 / 17.0),
-}
-RANK_W = [1.0 / math.log2(i + 2) for i in range(10)]
-IDEAL = [0.0]
-for _w in RANK_W:
-    IDEAL.append(IDEAL[-1] + _w)
-ELIGIBLE_LIMIT = 25000
-BREAKOUT_TARGET = 100000
+
+def median(xs):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    m = n // 2
+    return float(s[m]) if n % 2 else 0.5 * (s[m - 1] + s[m])
+
+
+_SLOPE_DEN = {n: sum((i - (n - 1) / 2.0) ** 2 for i in range(n)) for n in range(2, 20)}
+
+
+def slope(ys):
+    n = len(ys)
+    if n < 2:
+        return 0.0
+    mx = (n - 1) / 2.0
+    sxy = 0.0
+    sy = 0.0
+    for i, y in enumerate(ys):
+        sxy += i * y
+        sy += y
+    return (sxy - mx * sy) / _SLOPE_DEN[n]
 
 
 def sigmoid(z):
     if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z)) if z < 40 else 1.0
-    ez = math.exp(z) if z > -40 else 0.0
-    return ez / (1.0 + ez)
+        return 1.0 / (1.0 + math.exp(-z))
+    e = math.exp(z)
+    return e / (1.0 + e)
 
 
-def mean(xs):
-    return sum(xs) / len(xs) if xs else 0.0
+def logit(p):
+    p = min(0.999, max(0.001, p))
+    return math.log(p / (1.0 - p))
 
 
-def slope_log(d):
-    n = len(d)
-    if n < 2:
-        return 0.0
-    ys = [math.log(x + 1.0) for x in d]
-    mx = (n - 1) / 2.0
-    my = sum(ys) / n
-    den = 0.0
-    num = 0.0
-    for x in range(n):
-        den += (x - mx) ** 2
-        num += (x - mx) * (ys[x] - my)
-    return num / den if den else 0.0
-
-
-def shrink_sxx(n, c=8.0):
-    sxx = n * (n * n - 1) / 12.0
-    return sxx / (sxx + c) if sxx > 0 else 0.0
-
-
-def winsorize(h):
-    w = []
-    for t, x in enumerate(h):
-        if t == 0:
-            w.append(x)
-        else:
-            cap = 3.0 * statistics.median(h[max(0, t - 3):t]) + 30.0
-            w.append(min(x, cap))
-    return w
-
-
-def as_float(value, default=0.0):
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return default
-    return out if math.isfinite(out) else default
-
-
-def daily_series(game):
-    raw = game.get("daily_visits") or []
-    if not isinstance(raw, list):
-        raw = []
-    d = []
-    for x in raw:
-        v = as_float(x, 0.0)
-        d.append(v if v > 0 else 0.0)
-    try:
-        age = int(game.get("days_since_release") or len(d))
-    except (TypeError, ValueError):
-        age = len(d)
-    if age < 1:
-        age = 1
-    if len(d) == 14 and age < 14:
-        d = d[14 - age:]
-    return d, age
-
+# --------------------------------------------------------------------------
+# platform drift and week-kind posterior
+# --------------------------------------------------------------------------
 
 def platform_drift(games):
-    established = []
+    """Median log-growth slope of established games, shrunk when evidence
+    is thin (a two-game snapshot should not produce a confident drift)."""
     slopes = []
     for g in games:
-        if not isinstance(g, dict):
+        try:
+            if float(g.get("visits", 0)) >= ELIGIBLE_MAX:
+                d = [float(x) for x in g.get("daily_visits", [])]
+                if len(d) >= 4 and sum(d) > 0:
+                    slopes.append(slope([math.log(x + 1.0) for x in d]))
+        except Exception:
             continue
-        raw = g.get("daily_visits") or []
-        if len(raw) >= 4:
-            d = [max(as_float(x, 0.0), 0.0) for x in raw]
-            s = slope_log(d)
-            slopes.append(s)
-            if as_float(g.get("visits"), 0.0) >= ELIGIBLE_LIMIT:
-                established.append(s)
-    if len(established) >= 5:
-        return statistics.median(established)
-    if slopes:
-        return statistics.median(slopes)
-    return 0.0
-
-
-def eligible_drift(games, drift):
-    slopes = []
-    for g in games:
-        if not isinstance(g, dict):
-            continue
-        if as_float(g.get("visits"), 0.0) < ELIGIBLE_LIMIT:
-            h, _age = daily_series(g)
-            if len(h) >= 5:
-                slopes.append(slope_log(winsorize(h)))
     if not slopes:
-        return drift, drift
-    slopes.sort()
-    return slopes[len(slopes) // 2], slopes[min(len(slopes) - 1, int(0.75 * len(slopes)))]
+        return 0.0, 0
+    w = len(slopes) / (len(slopes) + 8.0)
+    return median(slopes) * w, len(slopes)
 
 
-def game_features(game, drift, edrift, eq75):
-    h, age = daily_series(game)
-    visits = max(as_float(game.get("visits"), 0.0), 0.0)
-    fav_n = max(as_float(game.get("favorites"), 0.0), 0.0)
-    sess_raw = game.get("avg_session_min", 10.0)
-    sess = as_float(sess_raw, 10.0) if sess_raw else 10.0
-    nh = len(h)
-    need = max(float(BREAKOUT_TARGET) - visits, 1.0)
-    need_day = need / 30.0
-    w = winsorize(h) if nh else [0.0]
-    l3 = mean(w[-3:]) if nh else 0.0
-    b = slope_log(w) if nh >= 2 else 0.0
-    b6 = slope_log(w[-6:]) if nh >= 3 else b
-    b3 = slope_log(w[-3:]) if nh >= 3 else b
-    b_s = drift + (b - drift) * shrink_sxx(nh)
-    b6_s = drift + (b6 - drift) * shrink_sxx(min(nh, 6))
-    b3_s = drift + (b3 - drift) * shrink_sxx(min(nh, 3))
-    if nh >= 6:
-        r = math.log((mean(w[-3:]) + 1.0) / (mean(w[-6:-3]) + 1.0))
-    elif nh >= 2:
-        r = b_s * 3.0
-    else:
-        r = 0.0
-    jump = 0.0
-    for t in range(1, nh):
-        prev = h[max(0, t - 3):t]
-        jump = max(jump, math.log((h[t] + 1.0) / (statistics.median(prev) + 1.0)))
-    jpen = max(0.0, jump - 1.05)
-    total = sum(h)
-    spike_share = (max(h) / total) if (nh >= 6 and total > 0) else 0.0
-    base_med = statistics.median(w)
-    f = {
-        "nh": nh, "age": age, "visits": visits, "need": need,
-        "l3": l3, "base_med": base_med,
-        "ll3": max(-6.0, min(2.0, math.log((l3 + 1.0) / need_day))),
-        "lb": max(-6.0, min(2.0, math.log((base_med + 1.0) / need_day))),
-        "b_s": b_s, "b6_s": b6_s, "b3_s": b3_s,
-        "fade": max(0.0, b_s - b3_s),
-        "r": max(-2.0, min(2.0, r)),
-        "jpen": jpen, "jpen2": jpen * jpen,
-        "spen": max(0.0, spike_share - 0.30),
-        "lfav": math.log((fav_n + 15.0) / (visits + 300.0)),
-        "lsess": math.log(max(sess, 0.5)),
-        "ageh": max(0.0, math.log(age / 55.0)) if age > 55 else 0.0,
-        "launch": 1.0 if age <= 2 else 0.0,
-        "young": 1.0 if age <= 4 else 0.0,
-        "drift": drift, "edrift": edrift, "eq75": eq75,
-    }
-    return f
+# Week kinds by drift centre; priors follow the hidden mix (6 quiet,
+# 3 normal, 6 viral, 2 empty of 17).
+KIND_CENTRES = (
+    ("empty", -0.0235, 2.0 / 17.0),
+    ("quiet", -0.0082, 6.0 / 17.0),
+    ("normal", 0.0012, 3.0 / 17.0),
+    ("viral", 0.0265, 6.0 / 17.0),
+)
+KIND_SD = 0.0045
+KIND_EXPECTED_BREAKOUTS = {"empty": 0.0, "quiet": 3.0, "normal": 6.0, "viral": 14.5}
+DEFAULT_POSTERIOR = {"empty": 0.05, "quiet": 0.30, "normal": 0.35, "viral": 0.30}
 
 
-def project_x(f, stall=False):
-    ad, bd, log_h0, h1, h2, e0, e1, e2, yw, kex = THETA
-    zfav = (f["lfav"] - ZF[0]) / ZF[1]
-    zsess = (f["lsess"] - ZS[0]) / ZS[1]
-    s = 0.5 * (zfav + zsess)
-    drift = f["drift"]
-    drift_f = ad * drift + bd
-    excess_obs = min(max(f["b_s"] - drift, -0.08), 0.32)
-    excess_launch = e0 + e1 * s + e2 * drift * 20.0
-    if f["nh"] <= 2:
-        excess = excess_launch
-    elif f["nh"] <= 4:
-        excess = (1.0 - yw) * excess_obs + yw * excess_launch
-    else:
-        excess = excess_obs
-    excess = excess * (1.0 + kex * drift)
-    l0 = f["l3"] * math.exp(min(max(f["b_s"], -0.10), 0.35))
-    spike = f["jpen"] > 0.35
-    if spike:
-        excess = min(excess, 0.0)
-        l0 = f["base_med"] * math.exp(drift_f)
-    if stall:
-        if not spike:
-            excess = excess * SPAR[0] + SPAR[1]
-        half_life = math.exp(SPAR[2])
-    else:
-        half_life = min(max(math.exp(log_h0 + h1 * s + h2 * drift * 20.0), 4.0), 60.0)
-    proj = 0.0
-    for t in range(1, 31):
-        cum = drift_f * t + excess * half_life * (1.0 - math.exp(-t / half_life))
-        if cum > 4.6:
-            cum = 4.6
-        proj += l0 * math.exp(max(-20.0, min(12.0, cum)))
-    return math.log(max(proj, 1e-9) / f["need"]), s
-
-
-def dot(weights, xs):
+def kind_posterior(drift, n_established):
+    if n_established < 5:
+        return dict(DEFAULT_POSTERIOR)
+    weights = {}
     total = 0.0
-    for w, x in zip(weights, xs):
-        total += w * x
-    return total
+    for name, mu, prior in KIND_CENTRES:
+        z = (drift - mu) / KIND_SD
+        w = prior * math.exp(-0.5 * z * z)
+        weights[name] = w
+        total += w
+    if total <= 0:
+        return dict(DEFAULT_POSTERIOR)
+    return {k: v / total for k, v in weights.items()}
 
 
-def mech_prob(f, x, zfav, zsess):
-    drift20 = f["drift"] * 20.0
-    xs = (1.0, x, zfav, zsess, f["jpen"], f["jpen2"], f["ageh"],
-          f["launch"], f["young"], drift20, f["ll3"], f["spen"],
-          f["launch"] * x, f["young"] * x, x * drift20,
-          f["fade"] * 5.0, f["b6_s"] * 5.0,
-          f["edrift"] * 20.0, f["eq75"] * 20.0)
-    return sigmoid(dot(W_MECH, xs))
+# --------------------------------------------------------------------------
+# per-game features
+# --------------------------------------------------------------------------
+
+def winsorise(daily):
+    """Cap one-day spikes. A day above 2.5x the maximum of up to six prior
+    nonzero days (and above 300 visits) is replaced by 1.2x the prior
+    median: genuine exponential growers stay below ~1.6x their prior max,
+    while spike traps jump 5-30x and then fade. Returns the cleaned
+    series, a recent-spike flag, and the largest jump ratio seen."""
+    clean = list(daily)
+    spike_recent = 0.0
+    max_jump = 1.0
+    n = len(daily)
+    for t in range(n):
+        priors = [clean[j] for j in range(max(0, t - 6), t) if daily[j] > 0]
+        if len(priors) >= 2 and daily[t] > 300:
+            ratio = daily[t] / max(priors)
+            if ratio > max_jump:
+                max_jump = ratio
+            if ratio > 2.5:
+                clean[t] = median(priors) * 1.2
+                if t >= n - 4:
+                    spike_recent = 1.0
+    return clean, spike_recent, max_jump
 
 
-def launch_prob(f, zfav, zsess):
-    drift20 = f["drift"] * 20.0
-    xs = (1.0, f["ll3"], max(0.0, f["ll3"] + 0.5),
-          max(0.0, -f["ll3"] - 1.2), zfav, zsess, drift20,
-          f["b_s"] * 5.0, f["b3_s"] * 5.0, f["jpen"],
-          f["edrift"] * 20.0, f["ll3"] * drift20,
-          (zfav + zsess) * f["drift"] * 10.0)
-    return sigmoid(dot(W_LAUNCH, xs))
+def game_features(game, drift):
+    """Feature dict for one game, or None when it has no recorded visits."""
+    daily = [float(x) for x in game.get("daily_visits", [])]
+    visits = float(game.get("visits", 0))
+    favorites = float(game.get("favorites", 0))
+    session = float(game.get("avg_session_min", 0) or 0)
+    age = float(game.get("days_since_release", 1) or 1)
+    clean, spike_recent, max_jump = winsorise(daily)
+    nonzero = [x for x in clean if x > 0]
+    hist = len(nonzero)
+    if hist == 0 or not daily:
+        return None
+
+    trailing_zeros = 0
+    for x in reversed(daily):
+        if x == 0:
+            trailing_zeros += 1
+        else:
+            break
+    decay = 0.45 ** trailing_zeros
+    last3 = median(nonzero[-3:]) * decay
+    last7 = median(nonzero[-7:]) * decay
+    level = max(last3, 0.35 * last7, 1.0)
+    last_day = clean[-1]
+
+    logs = [math.log(x + 1.0) for x in nonzero]
+    if hist >= 3:
+        slope_full = slope(logs)
+        slope_recent = slope(logs[-7:])
+        slope_last3 = slope(logs[-3:])
+        slope_early = slope(logs[: max(2, hist // 2)])
+    elif hist == 2:
+        slope_full = slope_recent = slope_last3 = slope_early = logs[1] - logs[0]
+    else:
+        slope_full = slope_recent = slope_last3 = slope_early = 0.0
+    shrink = hist / (hist + 2.5)
+    slope_recent *= shrink
+    slope_full *= shrink
+    slope_last3 *= hist / (hist + 4.0)
+    accel = slope_recent - slope_early * shrink
+
+    if hist >= 4:
+        half = hist // 2
+        w2w1 = (sum(nonzero[half:]) + 5.0) / (sum(nonzero[:half]) + 5.0)
+    else:
+        w2w1 = 1.0
+    pairs = [(nonzero[i], nonzero[i + 1]) for i in range(len(nonzero) - 1)]
+    upfrac = (sum(1 for a, b in pairs if b > a) / len(pairs)) if pairs else 0.5
+    if hist >= 3:
+        diffs = [logs[i + 1] - logs[i] for i in range(len(logs) - 1)]
+        mean_diff = sum(diffs) / len(diffs)
+        vol = math.sqrt(sum((x - mean_diff) ** 2 for x in diffs) / len(diffs))
+    else:
+        vol = 0.3
+    max_share = max(daily) / max(1.0, sum(daily))
+
+    fav_share = (favorites + 2.0) / (visits + 40.0)
+    fav_clamped = min(0.6, max(0.002, fav_share))
+    fav_logit = math.log(fav_clamped / (1.0 - fav_clamped))
+    sess_z = max(-2.5, min(2.5, (session - 13.0) / 7.0))
+    stay = 0.9 * (fav_logit + 2.9) + 0.55 * sess_z
+
+    needed_day = max(1.0, (BREAKOUT_MIN - visits) / 30.0)
+    growth_excess = slope_recent - drift
+
+    # Four 30-day projections in one pass: the growth rate decays with a
+    # half-life (sustaining path set by staying power; stall path 3 days;
+    # fixed 7- and 30-day paths), while platform drift continues linearly.
+    hl_sustain = math.exp(2.2 + 0.45 * stay)
+    g = max(-0.25, min(0.45, growth_excess))
+    half_lives = (hl_sustain, 3.0, 7.0, 30.0)
+    decays = [math.exp(-1.0 / hl) for hl in half_lives]
+    powers = [1.0, 1.0, 1.0, 1.0]
+    totals = [0.0, 0.0, 0.0, 0.0]
+    drift_term = 0.0
+    for _t in range(30):
+        drift_term += drift
+        for j in range(4):
+            powers[j] *= decays[j]
+            expo = g * half_lives[j] * (1.0 - powers[j]) + drift_term
+            totals[j] += level * math.exp(max(-3.0, min(6.0, expo)))
+    proj_sustain, proj_stall, proj_hl7, proj_hl30 = totals
+    log_proj_sustain = math.log((proj_sustain + visits) / BREAKOUT_MIN)
+    log_need_ratio = math.log((level + 1.0) / needed_day)
+    log_level = math.log(level + 1.0)
+    launch_growth = ((logs[-1] - logs[0]) / max(1, hist - 1)) * shrink if hist >= 2 else 0.0
+
+    return {
+        "id": game.get("id"),
+        "hist": float(hist),
+        "logvis": math.log(visits + 1.0),
+        "loglevel": log_level,
+        "loglast": math.log(last_day + 1.0),
+        "logfirst": math.log(nonzero[0] + 1.0),
+        "slope_recent": slope_recent,
+        "slope_full": slope_full,
+        "slope_last3": slope_last3,
+        "accel": accel,
+        "slope_excess": growth_excess,
+        "slope_pos": max(0.0, growth_excess),
+        "slope_neg": min(0.0, growth_excess),
+        "w2w1": math.log(w2w1),
+        "upfrac": upfrac,
+        "vol": vol,
+        "decay_ratio": math.log((last3 + 1.0) / (last7 + 1.0)),
+        "maxshare": max_share,
+        "spike_recent": spike_recent,
+        "logjump": math.log(max(1.0, max_jump)),
+        "favlogit": fav_logit,
+        "sess_z": sess_z,
+        "stay": stay,
+        "stay_pos": max(0.0, stay),
+        "logfav": math.log(favorites + 1.0),
+        "log_need_ratio": log_need_ratio,
+        "need_pos": max(0.0, log_need_ratio),
+        "log_proj_sus": log_proj_sustain,
+        "log_proj_stall": math.log((proj_stall + visits) / BREAKOUT_MIN),
+        "log_proj_hl7": math.log((proj_hl7 + visits) / BREAKOUT_MIN),
+        "log_proj_hl30": math.log((proj_hl30 + visits) / BREAKOUT_MIN),
+        "proj_sus_pos": max(0.0, log_proj_sustain),
+        "slope_x_level": slope_recent * log_level,
+        "drift": drift,
+        "drift_x_stay": drift * stay,
+        "drift_x_slope": drift * slope_recent * 10.0,
+        "drift_x_level": drift * log_level,
+        "stay_x_slope": stay * growth_excess,
+        "launch_growth": launch_growth,
+        "logage": math.log(age + 1.0),
+        "launch": 1.0 if hist <= 5 else 0.0,
+    }
 
 
-def breakout_prob(f):
-    zfav = (f["lfav"] - ZF[0]) / ZF[1]
-    zsess = (f["lsess"] - ZS[0]) / ZS[1]
-    if f["nh"] <= LAUNCH_MAX_NH:
-        return launch_prob(f, zfav, zsess)
-    x_a, s = project_x(f, stall=False)
-    x_b, _s = project_x(f, stall=True)
-    p_a = mech_prob(f, x_a, zfav, zsess)
-    p_b = mech_prob(f, x_b, zfav, zsess)
-    drift20 = f["drift"] * 20.0
-    z_sustain = (1.0, s, drift20, min(f["nh"], 14) / 14.0,
-                 f["b_s"] * 5.0, f["ll3"], max(0.0, f["ll3"] + 0.5))
-    pi = sigmoid(dot(Q_SUSTAIN, z_sustain))
-    p_mech = pi * p_a + (1.0 - pi) * p_b
-    if f["nh"] >= 5:
-        p_late = sigmoid(LATE[0] + LATE[1] * drift20
-                         + LATE[2] * f["ageh"] + LATE[3] * f["ll3"])
-        p_mech = 1.0 - (1.0 - p_mech) * (1.0 - p_late)
-    xs_pure = (1.0, f["ll3"], f["b_s"] * 5.0, f["b6_s"] * 5.0,
-               f["b3_s"] * 5.0, f["r"], zfav, zsess, f["jpen"],
-               f["jpen2"], f["ageh"], f["launch"], f["young"], drift20,
-               f["lb"], f["spen"], f["fade"] * 5.0,
-               f["ll3"] * f["b_s"] * 5.0, f["launch"] * f["ll3"],
-               f["young"] * f["b_s"] * 5.0)
-    p_pure = sigmoid(dot(W_PURE, xs_pure))
-    return BLEND_MECH * p_mech + (1.0 - BLEND_MECH) * p_pure
+def add_snapshot_features(rows):
+    """Within-snapshot percentile and z-score features among eligible games:
+    breakouts are won against the rest of the same snapshot."""
+    if not rows:
+        return rows
+    for key in ("loglevel", "slope_recent", "log_proj_sus", "stay", "log_need_ratio"):
+        vals = sorted(r[key] for r in rows)
+        n = len(vals)
+        mu = sum(vals) / n
+        sd = math.sqrt(sum((v - mu) ** 2 for v in vals) / n) or 1.0
+        rank = {}
+        for i, v in enumerate(vals):
+            rank.setdefault(v, i)
+        for r in rows:
+            r["pct_" + key] = rank[r[key]] / max(1, n - 1)
+            r["z_" + key] = (r[key] - mu) / sd
+    return rows
 
 
-def empty_posterior(drift):
-    log_posts = {}
-    for kind, (mu, sd, prior) in KIND_STATS.items():
-        log_posts[kind] = (math.log(prior) - math.log(sd)
-                           - 0.5 * ((drift - mu) / sd) ** 2)
-    top = max(log_posts.values())
-    posts = {k: math.exp(v - top) for k, v in log_posts.items()}
-    return posts["empty"] / sum(posts.values())
+# --------------------------------------------------------------------------
+# fitted model (weights fitted on the 12 practice snapshots; see README)
+# Each group is an ensemble of logistic + ridge-Platt blends, averaged.
+# --------------------------------------------------------------------------
+
+FEATS_MAIN = [
+    "logvis", "loglevel", "loglast", "slope_recent", "slope_full", "slope_last3",
+    "accel", "slope_excess", "slope_pos", "slope_neg", "w2w1", "upfrac", "vol",
+    "decay_ratio", "maxshare", "spike_recent", "logjump", "favlogit", "sess_z",
+    "stay", "stay_pos", "logfav", "log_need_ratio", "need_pos", "log_proj_sus",
+    "log_proj_stall", "log_proj_hl7", "log_proj_hl30", "proj_sus_pos",
+    "slope_x_level", "drift", "drift_x_stay", "drift_x_slope", "drift_x_level",
+    "stay_x_slope", "hist", "logage",
+    "pct_loglevel", "pct_slope_recent", "pct_log_proj_sus", "z_log_proj_sus", "z_stay",
+]
+FEATS_LAUNCH = [
+    "logvis", "loglevel", "loglast", "logfirst", "launch_growth", "slope_recent",
+    "slope_pos", "upfrac", "favlogit", "sess_z", "stay", "stay_pos",
+    "log_need_ratio", "need_pos", "log_proj_sus", "log_proj_hl30", "proj_sus_pos",
+    "drift", "drift_x_stay", "drift_x_level", "hist",
+    "pct_loglevel", "pct_log_proj_sus", "z_log_proj_sus",
+]
+
+# Fitted weights: per group, an ensemble of three members (logistic L2
+# strengths 0.01/0.02/0.04 for main, 0.12/0.12/0.06 for launch). Each
+# member holds standardisation stats, ridge weights with its Platt map,
+# logistic weights, the blend weight, and the group's Platt calibration.
+MODEL = {
+    "main": [
+        {"mu": [8.270492, 4.412929, 4.428634, 0.009498, 0.006462, 0.007007, 0.008143, 0.010325, 0.029662, -0.019337, 0.078614, 0.476159, 0.249142, 0.026217, 0.157516, 0.088398, 0.386471, -3.04924, 0.117744, -0.069557, 0.387499, 5.175055, -3.624745, 0.0, -2.520137, -2.573938, -2.538523, -2.420761, 0.005267, 0.053168, -0.000827, -8e-06, 0.003742, -0.003769, -0.000347, 13.446509, 4.045201, 0.457806, 0.50504, 0.488724, -0.046812, 0.00684], "sd": [1.212803, 1.43359, 1.449884, 0.068126, 0.056565, 0.126897, 0.054467, 0.064618, 0.04559, 0.03082, 0.457504, 0.147295, 0.07844, 0.20209, 0.114792, 0.283873, 0.925823, 0.604859, 1.043758, 1.018725, 0.553546, 1.324313, 1.472369, 1.0, 1.242007, 1.197964, 1.224753, 1.355117, 0.065175, 0.351911, 0.01727, 0.017572, 0.01224, 0.080278, 0.066766, 1.64719, 1.209666, 0.284433, 0.283245, 0.28756, 0.999397, 1.004452], "ridge_w": [0.095734, 0.025698, 0.112976, -0.058192, 0.203645, -0.010703, -0.061775, -0.042923, -0.074287, 0.019895, 0.021095, 0.020116, -0.024649, -0.051841, 0.124865, 0.033705, -0.195623, -0.009464, 0.024693, 0.008857, -0.030193, 0.072616, 0.016816, 0.0, 0.237837, 0.197095, 0.196219, 0.162183, 0.00454, 0.071787, -0.068955, 0.027181, 0.004065, 0.060434, 0.037972, 0.056642, -0.018456, -0.005482, 0.026838, -0.012304, 0.182636, 0.020989], "log_w": [-5.069912, 0.022953, 0.139912, 0.17509, 0.050895, 0.267685, -0.057702, -0.228628, 0.028848, 0.049906, -0.013339, 0.250788, 0.024003, 0.053348, -0.069436, -0.123172, -0.139655, -0.121626, 0.168369, 0.006861, 0.093837, -0.040541, 0.096243, 0.133351, 0.0, 0.13349, 0.10957, 0.119517, 0.138219, 0.01502, 0.310573, 0.092831, 0.127831, -0.045624, 0.215005, 0.129547, 0.106209, -0.051501, 0.145692, -0.057071, 0.02591, 0.116745, 0.097156], "ridge_ym": 9.00155, "platt_reg": [-1.26457, -0.240261], "blend": 0.9, "platt_blend": [0.115598, 1.167102]},
+        {"mu": [8.270492, 4.412929, 4.428634, 0.009498, 0.006462, 0.007007, 0.008143, 0.010325, 0.029662, -0.019337, 0.078614, 0.476159, 0.249142, 0.026217, 0.157516, 0.088398, 0.386471, -3.04924, 0.117744, -0.069557, 0.387499, 5.175055, -3.624745, 0.0, -2.520137, -2.573938, -2.538523, -2.420761, 0.005267, 0.053168, -0.000827, -8e-06, 0.003742, -0.003769, -0.000347, 13.446509, 4.045201, 0.457806, 0.50504, 0.488724, -0.046812, 0.00684], "sd": [1.212803, 1.43359, 1.449884, 0.068126, 0.056565, 0.126897, 0.054467, 0.064618, 0.04559, 0.03082, 0.457504, 0.147295, 0.07844, 0.20209, 0.114792, 0.283873, 0.925823, 0.604859, 1.043758, 1.018725, 0.553546, 1.324313, 1.472369, 1.0, 1.242007, 1.197964, 1.224753, 1.355117, 0.065175, 0.351911, 0.01727, 0.017572, 0.01224, 0.080278, 0.066766, 1.64719, 1.209666, 0.284433, 0.283245, 0.28756, 0.999397, 1.004452], "ridge_w": [0.095734, 0.025698, 0.112976, -0.058192, 0.203645, -0.010703, -0.061775, -0.042923, -0.074287, 0.019895, 0.021095, 0.020116, -0.024649, -0.051841, 0.124865, 0.033705, -0.195623, -0.009464, 0.024693, 0.008857, -0.030193, 0.072616, 0.016816, 0.0, 0.237837, 0.197095, 0.196219, 0.162183, 0.00454, 0.071787, -0.068955, 0.027181, 0.004065, 0.060434, 0.037972, 0.056642, -0.018456, -0.005482, 0.026838, -0.012304, 0.182636, 0.020989], "log_w": [-4.971755, 0.025392, 0.128392, 0.147034, 0.063097, 0.222057, -0.033034, -0.181853, 0.039135, 0.057509, -0.003019, 0.213313, 0.055347, 0.03715, -0.025807, -0.097721, -0.122596, -0.095128, 0.132447, 0.020354, 0.082245, -0.002261, 0.081915, 0.123546, 0.0, 0.12895, 0.107096, 0.115806, 0.130755, 0.02873, 0.211772, 0.102475, 0.105876, -0.002312, 0.174495, 0.110888, 0.078881, -0.051254, 0.133048, -0.009945, 0.061783, 0.113232, 0.085368], "ridge_ym": 9.00155, "platt_reg": [-1.26457, -0.240261], "blend": 0.9, "platt_blend": [0.143165, 1.164776]},
+        {"mu": [8.270492, 4.412929, 4.428634, 0.009498, 0.006462, 0.007007, 0.008143, 0.010325, 0.029662, -0.019337, 0.078614, 0.476159, 0.249142, 0.026217, 0.157516, 0.088398, 0.386471, -3.04924, 0.117744, -0.069557, 0.387499, 5.175055, -3.624745, 0.0, -2.520137, -2.573938, -2.538523, -2.420761, 0.005267, 0.053168, -0.000827, -8e-06, 0.003742, -0.003769, -0.000347, 13.446509, 4.045201, 0.457806, 0.50504, 0.488724, -0.046812, 0.00684], "sd": [1.212803, 1.43359, 1.449884, 0.068126, 0.056565, 0.126897, 0.054467, 0.064618, 0.04559, 0.03082, 0.457504, 0.147295, 0.07844, 0.20209, 0.114792, 0.283873, 0.925823, 0.604859, 1.043758, 1.018725, 0.553546, 1.324313, 1.472369, 1.0, 1.242007, 1.197964, 1.224753, 1.355117, 0.065175, 0.351911, 0.01727, 0.017572, 0.01224, 0.080278, 0.066766, 1.64719, 1.209666, 0.284433, 0.283245, 0.28756, 0.999397, 1.004452], "ridge_w": [0.095734, 0.025698, 0.112976, -0.058192, 0.203645, -0.010703, -0.061775, -0.042923, -0.074287, 0.019895, 0.021095, 0.020116, -0.024649, -0.051841, 0.124865, 0.033705, -0.195623, -0.009464, 0.024693, 0.008857, -0.030193, 0.072616, 0.016816, 0.0, 0.237837, 0.197095, 0.196219, 0.162183, 0.00454, 0.071787, -0.068955, 0.027181, 0.004065, 0.060434, 0.037972, 0.056642, -0.018456, -0.005482, 0.026838, -0.012304, 0.182636, 0.020989], "log_w": [-4.820257, 0.024852, 0.11233, 0.121825, 0.068596, 0.177912, -0.009481, -0.131706, 0.047618, 0.062444, 0.007469, 0.172426, 0.070616, 0.018196, 0.007654, -0.070376, -0.098668, -0.070027, 0.099557, 0.029259, 0.069688, 0.022882, 0.066491, 0.108836, 0.0, 0.118526, 0.098442, 0.106526, 0.119943, 0.044128, 0.15521, 0.092427, 0.082458, 0.034539, 0.138184, 0.091483, 0.050249, -0.047652, 0.117767, 0.019116, 0.078835, 0.104468, 0.072372], "ridge_ym": 9.00155, "platt_reg": [-1.26457, -0.240261], "blend": 0.9, "platt_blend": [0.184679, 1.163752]},
+    ],
+    "launch": [
+        {"mu": [6.807263, 5.844987, 5.827486, 5.850797, -0.002001, -0.000596, 0.033638, 0.495259, -3.04049, 0.030282, -0.109786, 0.356337, -2.249143, 0.0, -2.121462, -2.049745, 0.008106, -0.00223, -0.001173, -0.012951, 2.901198, 0.739528, 0.567217, 0.279048], "sd": [1.198137, 1.03509, 1.026851, 1.059938, 0.089251, 0.088627, 0.055909, 0.311135, 0.578223, 1.027879, 0.984999, 0.538821, 1.051315, 1.0, 1.191269, 1.391479, 0.054217, 0.016694, 0.016597, 0.099065, 1.235381, 0.207363, 0.29649, 0.957211], "ridge_w": [-0.022437, 0.089461, 0.13931, -0.004846, 0.028105, 0.038999, -0.064617, 0.043952, 0.107104, 0.115506, 0.12288, -0.046666, 0.084824, 0.0, 0.071173, 0.119891, 0.028966, 0.157575, 0.114981, 0.052085, -0.043868, 0.154652, 0.171082, 0.073818], "log_w": [-3.377751, 0.005788, 0.068252, 0.077844, 0.036721, 0.06391, 0.06765, 0.002562, 0.065135, 0.116148, 0.107985, 0.123341, 0.125435, 0.065203, 0.0, 0.095816, 0.100938, 0.098437, 0.214938, 0.203928, 0.228742, -0.068699, 0.101901, 0.07698, 0.052554], "ridge_ym": 9.335683, "platt_reg": [-1.38436, -0.073403], "blend": 0.4, "platt_blend": [0.143526, 1.331527]},
+        {"mu": [6.807263, 5.844987, 5.827486, 5.850797, -0.002001, -0.000596, 0.033638, 0.495259, -3.04049, 0.030282, -0.109786, 0.356337, -2.249143, 0.0, -2.121462, -2.049745, 0.008106, -0.00223, -0.001173, -0.012951, 2.901198, 0.739528, 0.567217, 0.279048], "sd": [1.198137, 1.03509, 1.026851, 1.059938, 0.089251, 0.088627, 0.055909, 0.311135, 0.578223, 1.027879, 0.984999, 0.538821, 1.051315, 1.0, 1.191269, 1.391479, 0.054217, 0.016694, 0.016597, 0.099065, 1.235381, 0.207363, 0.29649, 0.957211], "ridge_w": [-0.022437, 0.089461, 0.13931, -0.004846, 0.028105, 0.038999, -0.064617, 0.043952, 0.107104, 0.115506, 0.12288, -0.046666, 0.084824, 0.0, 0.071173, 0.119891, 0.028966, 0.157575, 0.114981, 0.052085, -0.043868, 0.154652, 0.171082, 0.073818], "log_w": [-3.377751, 0.005788, 0.068252, 0.077844, 0.036721, 0.06391, 0.06765, 0.002562, 0.065135, 0.116148, 0.107985, 0.123341, 0.125435, 0.065203, 0.0, 0.095816, 0.100938, 0.098437, 0.214938, 0.203928, 0.228742, -0.068699, 0.101901, 0.07698, 0.052554], "ridge_ym": 9.335683, "platt_reg": [-1.38436, -0.073403], "blend": 0.4, "platt_blend": [0.143526, 1.331527]},
+        {"mu": [6.807263, 5.844987, 5.827486, 5.850797, -0.002001, -0.000596, 0.033638, 0.495259, -3.04049, 0.030282, -0.109786, 0.356337, -2.249143, 0.0, -2.121462, -2.049745, 0.008106, -0.00223, -0.001173, -0.012951, 2.901198, 0.739528, 0.567217, 0.279048], "sd": [1.198137, 1.03509, 1.026851, 1.059938, 0.089251, 0.088627, 0.055909, 0.311135, 0.578223, 1.027879, 0.984999, 0.538821, 1.051315, 1.0, 1.191269, 1.391479, 0.054217, 0.016694, 0.016597, 0.099065, 1.235381, 0.207363, 0.29649, 0.957211], "ridge_w": [-0.022437, 0.089461, 0.13931, -0.004846, 0.028105, 0.038999, -0.064617, 0.043952, 0.107104, 0.115506, 0.12288, -0.046666, 0.084824, 0.0, 0.071173, 0.119891, 0.028966, 0.157575, 0.114981, 0.052085, -0.043868, 0.154652, 0.171082, 0.073818], "log_w": [-3.599528, -0.014283, 0.084633, 0.09677, 0.031804, 0.07575, 0.084809, -0.014645, 0.07835, 0.15535, 0.12378, 0.153118, 0.150004, 0.079181, 0.0, 0.10396, 0.122149, 0.096248, 0.288489, 0.282613, 0.302588, -0.092347, 0.153763, 0.092974, 0.040848], "ridge_ym": 9.335683, "platt_reg": [-1.38436, -0.073403], "blend": 0.4, "platt_blend": [0.296438, 1.41285]},
+    ],
+}
+
+FLOOR_BASE = 0.0012
+FLOOR_STAY = 0.0035
 
 
-def choose_length(probs, q_empty):
-    # Exact expected bounty points for each list length under independent
-    # breakout probabilities: enumerate hit subsets of the top 10 and fold
-    # in the tail breakout-count distribution (capped at 10).
-    if not probs:
-        return 0
-    top = probs[:10]
-    m = len(top)
-    tail_dist = [0.0] * 11
-    tail_dist[0] = 1.0
-    for p in probs[10:]:
-        nxt = [0.0] * 11
-        for k in range(11):
-            if tail_dist[k] == 0.0:
+def _standardised(feats, row, mu, sd):
+    return [(row[f] - m) / s for f, m, s in zip(feats, mu, sd)]
+
+
+def group_probability(group_name, feats, row):
+    """Calibrated breakout probability and the raw ensemble score used
+    for ranking (ranking on the raw score avoids cap ties)."""
+    members = MODEL[group_name]
+    if not members:
+        return 0.0, 0.0
+    raw_total = 0.0
+    prob_total = 0.0
+    for member in members:
+        xs = _standardised(feats, row, member["mu"], member["sd"])
+        ridge_mu = member["ridge_ym"] + sum(w * x for w, x in zip(member["ridge_w"], xs))
+        p_ridge = sigmoid(member["platt_reg"][0] + member["platt_reg"][1] * ridge_mu)
+        p_log = sigmoid(member["log_w"][0] + sum(w * x for w, x in zip(member["log_w"][1:], xs)))
+        raw = member["blend"] * p_log + (1.0 - member["blend"]) * p_ridge
+        raw_total += raw
+        prob_total += sigmoid(member["platt_blend"][0] + member["platt_blend"][1] * logit(raw))
+    n = len(members)
+    return prob_total / n, raw_total / n
+
+
+def breakout_probabilities(rows):
+    probs = []
+    raw_scores = []
+    for row in rows:
+        if row["launch"]:
+            p, raw = group_probability("launch", FEATS_LAUNCH, row)
+        else:
+            p, raw = group_probability("main", FEATS_MAIN, row)
+        floor = FLOOR_BASE + FLOOR_STAY * max(0.0, min(1.5, row["stay"]))
+        p = max(p, min(0.025, floor))
+        probs.append(min(0.97, p))
+        raw_scores.append(raw)
+    return probs, raw_scores
+
+
+def rescale_probabilities(probs, posterior):
+    """Scale probabilities so their sum matches the week-kind posterior's
+    expected breakout count; ranking is unchanged, list-length maths and
+    the breakout-count distribution become honest."""
+    expected = sum(posterior[k] * KIND_EXPECTED_BREAKOUTS[k] for k in KIND_EXPECTED_BREAKOUTS)
+    total = sum(probs)
+    if total <= 0:
+        return probs
+    factor = max(0.4, min(3.0, expected / total))
+    return [min(0.97, p * factor) for p in probs]
+
+
+# --------------------------------------------------------------------------
+# expected-points list policy
+# --------------------------------------------------------------------------
+
+DISC = [1.0 / math.log2(i + 2) for i in range(10)]
+DENOM = [sum(DISC[:m]) for m in range(11)]
+
+
+# Earned-points thresholds: _BAR_EARNED[k][b] = (e02, e04, e06), the
+# earned sums at which a k-pick list clears bars 0.2/0.4/0.6 when the
+# snapshot holds b breakouts (b capped at 10 for the denominator).
+_BAR_EARNED = []
+for _k in range(11):
+    _row = []
+    for _b in range(21):
+        _m = max(_k, min(_b, 10))
+        _row.append((0.2 * DENOM[_m], 0.4 * DENOM[_m], 0.6 * DENOM[_m]))
+    _BAR_EARNED.append(_row)
+
+
+def expected_points(ranked_probs, p_empty, lam_rest):
+    """Expected hidden points for list lengths 0..len(ranked_probs).
+    Enumerates which picks hit (2^k subsets, built incrementally) against
+    a Poisson count of breakouts among the remaining eligible games; a
+    breakout week pays 6 points scaled by the share of bars (0.2/0.4/0.6)
+    the score clears, an empty week pays 5 only to an empty list."""
+    lam = max(0.0, min(20.0, lam_rest))
+    pmf = [math.exp(-lam)]
+    for x in range(1, 21):
+        pmf.append(pmf[-1] * lam / x)
+    # subset probabilities and earned sums over the full 10 picks, built
+    # by adding one pick at a time; length-k lists use the first k picks.
+    out = [p_empty * 5.0]
+    # probs_by_mask[k]: list over masks of (prob, earned, hits) for first k
+    cur = [(1.0, 0.0, 0)]
+    for k in range(1, len(ranked_probs) + 1):
+        p_i = ranked_probs[k - 1]
+        nxt = []
+        for prob, earned, hits in cur:
+            nxt.append((prob * (1.0 - p_i), earned, hits))
+            nxt.append((prob * p_i, earned + DISC[k - 1], hits + 1))
+        cur = nxt
+        thresholds = _BAR_EARNED[k]
+        ep = 0.0
+        for prob, earned, hits in cur:
+            if prob < 1e-12:
                 continue
-            if k < 10:
-                nxt[k] += tail_dist[k] * (1.0 - p)
-                nxt[k + 1] += tail_dist[k] * p
-            else:
-                nxt[10] += tail_dist[k]
-        tail_dist = nxt
-    # subset table: (probability, hits in top, gains per length 1..m)
-    subsets = []
-    for mask in range(1 << m):
-        prob = 1.0
-        hits = 0
-        gains = [0.0] * (m + 1)
-        run = 0.0
-        for i in range(m):
-            if mask & (1 << i):
-                prob *= top[i]
-                hits += 1
-                run += RANK_W[i]
-            else:
-                prob *= 1.0 - top[i]
-            gains[i + 1] = run
-        subsets.append((prob, hits, gains))
-    p_none = 1.0
-    for p in probs:
-        p_none *= 1.0 - p
-    p_nz = 1.0 - p_none
-    best_len = 0
-    best_val = q_empty * 5.0
-    if p_nz <= 0:
-        return 0
-    for length in range(1, m + 1):
-        total = 0.0
-        for prob, hits, gains in subsets:
-            if prob == 0.0:
-                continue
-            gain = gains[length]
-            for k in range(11):
-                pk = tail_dist[k]
-                if pk == 0.0 or (hits == 0 and k == 0):
+            for x in range(21):
+                b = hits + x
+                if b == 0 or pmf[x] < 1e-12:
                     continue
-                tc = hits + k
-                if tc > 10:
-                    tc = 10
-                n = length if length >= tc else tc
-                score = gain / IDEAL[n]
-                total += prob * pk * 2.0 * ((score >= 0.2) + (score >= 0.4) + (score >= 0.6))
-        val = (1.0 - q_empty) * total / p_nz
-        if val > best_val + 1e-12:
-            best_val = val
-            best_len = length
-    return best_len
-
-
-def solve_snapshot(snapshot):
-    games = snapshot.get("games") if isinstance(snapshot, dict) else None
-    if not isinstance(games, list):
-        return []
-    drift = platform_drift(games)
-    edrift, eq75 = eligible_drift(games, drift)
-    scored = []
-    seen = set()
-    for g in games:
-        if not isinstance(g, dict):
-            continue
-        gid = g.get("id")
-        if not isinstance(gid, str) or gid in seen:
-            continue
-        seen.add(gid)
-        if as_float(g.get("visits"), float(ELIGIBLE_LIMIT)) >= ELIGIBLE_LIMIT:
-            continue
-        f = game_features(g, drift, edrift, eq75)
-        scored.append((gid, breakout_prob(f)))
-    scored.sort(key=lambda item: (-item[1], item[0]))
-    probs = [p for _gid, p in scored]
-    length = choose_length(probs, empty_posterior(drift))
-    picks = [gid for gid, _p in scored[:length]]
-    # final validation: unique, eligible, at most 10
-    eligible = {gid for gid, _p in scored}
-    out = []
-    used = set()
-    for gid in picks:
-        if gid in eligible and gid not in used and len(out) < 10:
-            out.append(gid)
-            used.add(gid)
+                e02, e04, e06 = thresholds[min(b, 20)]
+                passed = (earned >= e02) + (earned >= e04) + (earned >= e06)
+                if passed:
+                    ep += prob * pmf[x] * passed
+        out.append((1.0 - p_empty) * ep * 2.0)
     return out
 
 
+def choose_picks(rows, probs, raw_scores, posterior):
+    order = sorted(range(len(rows)), key=lambda i: (-raw_scores[i], rows[i]["id"]))
+    ranked_ids = [rows[i]["id"] for i in order]
+    p_empty = posterior["empty"]
+    cond = [min(0.95, probs[i] / max(0.05, 1.0 - p_empty)) for i in order]
+    lam_rest = sum(cond[10:])
+    eps = expected_points(cond[:10], p_empty, lam_rest)
+    best_k = max(range(len(eps)), key=lambda k: (eps[k], -k))
+    return ranked_ids[:best_k]
+
+
+# --------------------------------------------------------------------------
+# snapshot handling and entry point
+# --------------------------------------------------------------------------
+
+def solve_snapshot(snapshot):
+    games = snapshot.get("games", [])
+    drift, n_established = platform_drift(games)
+    posterior = kind_posterior(drift, n_established)
+    eligible_ids = set()
+    rows = []
+    for game in games:
+        try:
+            gid = game.get("id")
+            visits = float(game.get("visits", 0))
+        except Exception:
+            continue
+        if not isinstance(gid, str) or visits >= ELIGIBLE_MAX:
+            continue
+        eligible_ids.add(gid)
+        feats = game_features(game, drift)
+        if feats is not None:
+            rows.append(feats)
+    if not rows:
+        return []
+    add_snapshot_features(rows)
+    probs, raw_scores = breakout_probabilities(rows)
+    probs = rescale_probabilities(probs, posterior)
+    picks = choose_picks(rows, probs, raw_scores, posterior)
+    # final validation: unique, eligible, at most 10
+    seen = set()
+    valid = []
+    for gid in picks:
+        if gid in eligible_ids and gid not in seen:
+            valid.append(gid)
+            seen.add(gid)
+        if len(valid) >= 10:
+            break
+    return valid
+
+
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     try:
-        os.makedirs(out_dir, exist_ok=True)
-    except OSError:
-        pass
-    try:
-        names = sorted(os.listdir(in_dir))
-    except OSError:
-        return
+        names = sorted(os.listdir(input_dir))
+    except Exception:
+        return 0
+    os.makedirs(output_dir, exist_ok=True)
     for name in names:
         if not name.endswith(".in"):
             continue
-        in_path = os.path.join(in_dir, name)
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        case_id = name[:-3]
         picks = []
         try:
-            with open(in_path, "rb") as fh:
-                snapshot = json.loads(fh.read().decode("utf-8-sig"))
+            with open(os.path.join(input_dir, name), "r", encoding="utf-8-sig") as fh:
+                snapshot = json.load(fh)
             picks = solve_snapshot(snapshot)
         except Exception:
             picks = []
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": picks}, separators=(",", ":")))
-            fh.write("\n")
+        try:
+            with open(os.path.join(output_dir, case_id + ".out"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ranked": picks}) + "\n")
+        except Exception:
+            continue
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

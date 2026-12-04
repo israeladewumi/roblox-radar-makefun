@@ -11,11 +11,13 @@ Model: a blend of two fitted views of the same 14-day history.
   2. A growth-projection model: a ridge regression of realised 30-day
      growth on the same features, turned into a breakout probability from
      the projected margin over 100,000 visits and the residual spread.
-The two probabilities are combined geometrically and calibrated. The list
-length is chosen to maximise expected test points under the scoring rule
-(discounted correct picks, bars at 0.2/0.4/0.6, empty list for a week where
-nothing breaks out), estimated by seeded Monte Carlo over the candidate
-probabilities with a drift-based prior for a nothing week.
+The three probabilities are combined geometrically (0.3 / 0.6 / 0.1) and
+calibrated. The list length maximises expected test points under the
+scoring rule (discounted correct picks, bars at 0.2/0.4/0.6, empty list
+for a week where nothing breaks out), computed exactly by subset
+enumeration over the top candidates combined with the Poisson-binomial
+hit-count distribution of the rest, under a drift-based nothing-week
+prior.
 
 Fitted offline on the kit's 12 practice snapshots (leave-one-snapshot-out
 validation in dev/); weights are embedded below. Pure standard library.
@@ -23,7 +25,6 @@ validation in dev/); weights are embedded below. Pure standard library.
 import json
 import math
 import os
-import random
 import sys
 
 DISC = [1.0 / math.log2(i + 2) for i in range(10)]
@@ -292,58 +293,68 @@ def predict_probs(elig):
 
 
 def choose_k(probs_sorted, drift, drift_known=True):
-    """List length maximising expected hidden points (seeded Monte Carlo).
+    """List length maximising expected hidden points, computed exactly.
 
     Week-kind mixture: with probability p0 the week is a nothing week
-    (drift-based; 2/17 base rate when drift is unobserved); otherwise
-    candidate breakouts are drawn conditioned on at least one success,
-    matching the 15-of-17 breakout-week structure.
+    (drift-based; 2/17 base rate when drift is unobserved) and the empty
+    list scores; otherwise candidates break out independently with the
+    fitted probabilities, conditioned on at least one success (15 of 17
+    hidden weeks have breakouts). For each list length k <= 10 the
+    distribution of the discounted hit sum over the top-k is enumerated
+    over subsets, combined with the Poisson-binomial hit-count
+    distribution of the remaining candidates, and the expected points
+    2 * (P(score>=0.2) + P(score>=0.4) + P(score>=0.6)) are evaluated
+    in closed form.
     """
-    ps = [min(max(p, 0.0), 0.999) for p in probs_sorted[:40]]
-    if not ps:
+    ps = [min(max(p, 0.0), 0.999) for p in probs_sorted]
+    n = len(ps)
+    if n == 0:
         return 0
-    rng = random.Random(20261204)
-    mc = 4000
-    tail_mean = sum(probs_sorted[40:])
     p0 = 1.0 / (1.0 + math.exp((drift - 0.885) / 0.012)) if drift_known else 2.0 / 17.0
-    draws = []
-    tcounts = []
-    for _ in range(mc):
-        if rng.random() < p0:
-            draws.append([0.0] * len(ps))
-            tcounts.append(0)
-            continue
-        row = [0.0] * len(ps)
-        tail = 0
-        for _try in range(60):
-            row = [1.0 if rng.random() < p else 0.0 for p in ps]
-            tail = 0
-            if tail_mean > 0:
-                # Poisson tail by Knuth's method (tail_mean is small)
-                limit = math.exp(-tail_mean)
-                prod = 1.0
-                while True:
-                    prod *= rng.random()
-                    if prod <= limit:
-                        break
-                    tail += 1
-                    if tail > 60:
-                        break
-            if sum(row) + tail >= 1:
-                break
-        draws.append(row)
-        tcounts.append(int(sum(row)) + tail)
+    # suffix hit-count distributions, counts capped at 11 (11 means >= 11)
+    suf = [[0.0] * 12 for _ in range(n + 1)]
+    suf[n][0] = 1.0
+    for i in range(n - 1, -1, -1):
+        p = ps[i]
+        row, nxt = suf[i], suf[i + 1]
+        for c in range(12):
+            row[c] = nxt[c] * (1.0 - p) + (nxt[c - 1] * p if c > 0 else 0.0)
+        row[11] += nxt[11] * p
+    p_none = suf[0][0]
+    cond = (1.0 - p0) / max(1.0 - p_none, 1e-12)
     best_k = 0
-    best_e = 5.0 * (sum(1 for t in tcounts if t == 0) / mc)
-    for k in range(1, min(10, len(ps)) + 1):
-        e = 0.0
-        for row, t in zip(draws, tcounts):
-            if t == 0:
+    best_e = 5.0 * p0
+    kmax = min(10, n)
+    for k in range(1, kmax + 1):
+        rest = suf[k]
+        bar_prob = [0.0, 0.0, 0.0]
+        for mask in range(1 << k):
+            prob = 1.0
+            w = 0.0
+            h = 0
+            for i in range(k):
+                if mask & (1 << i):
+                    prob *= ps[i]
+                    w += DISC[i]
+                    h += 1
+                else:
+                    prob *= 1.0 - ps[i]
+            if prob <= 0.0 or w <= 0.0:
                 continue
-            num = sum(row[i] * DISC[i] for i in range(k))
-            sc = num / S[max(k, min(t, 10))]
-            e += (sc >= 0.2) + (sc >= 0.4) + (sc >= 0.6)
-        e = 2.0 * e / mc
+            for t_rest in range(12):
+                pr = rest[t_rest]
+                if pr <= 0.0:
+                    continue
+                t = h + t_rest
+                sc = w / S[max(k, min(t, 10))]
+                joint = prob * pr
+                if sc >= 0.2:
+                    bar_prob[0] += joint
+                if sc >= 0.4:
+                    bar_prob[1] += joint
+                if sc >= 0.6:
+                    bar_prob[2] += joint
+        e = 2.0 * cond * sum(bar_prob)
         if e > best_e:
             best_e = e
             best_k = k

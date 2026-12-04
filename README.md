@@ -41,8 +41,9 @@ standard library, weights embedded):
 
 The three probabilities combine geometrically (0.3 / 0.6 / 0.1) and are
 logit-calibrated. The list length maximises expected test points under the
-scoring rule, estimated by seeded Monte Carlo over the candidate
-probabilities with a drift-based nothing-week prior (breakout-week draws
+scoring rule, computed exactly: subset enumeration over the top-10
+candidates combined with the Poisson-binomial hit-count distribution of
+the rest, under a drift-based nothing-week prior (breakout weeks
 conditioned on at least one success, matching the 15-of-17 structure).
 
 ## Validation
@@ -57,8 +58,8 @@ A synthetic generator with planted archetypes (launches, steady growers,
 spikes, faders, late risers) stress-tests robustness to generator shift
 (`dev/synth_eval2.py`).
 
-Runtime ≈ 0.5 s for a 340-game snapshot including interpreter start
-(limit 2 s); output is deterministic (seeded Monte Carlo, byte-identical
+Runtime ≈ 0.3 s for a 340-game snapshot including interpreter start
+(limit 2 s); output is deterministic (exact computation, byte-identical
 reruns).
 
 ## Layout

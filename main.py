@@ -1262,12 +1262,14 @@ def snapshot_rows(snap):
         games = []
     drift = snapshot_drift(games)
     rows = []
+    seen = set()
     for g in games:
         if not isinstance(g, dict):
             continue
         gid = g.get("id")
-        if not isinstance(gid, str):
+        if not isinstance(gid, str) or gid in seen:
             continue
+        seen.add(gid)
         visits = as_float(g.get("visits", 0))
         if visits >= 25000:
             continue

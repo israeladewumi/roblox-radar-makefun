@@ -17,15 +17,14 @@ Method, fitted on the 12 public practice snapshots:
   * one-day spike traps are projected from their pre-spike base;
   * the projection feeds a regularised logistic model blended with a
     direct feature logistic model, plus a small late-riser floor;
-  * list length maximises expected bounty points under simulated breakout
-    sets, with an empty-week posterior from the drift.
-Standard library only; deterministic (fixed simulation seed).
+  * list length maximises the exact expected bounty points under the
+    fitted probabilities, with an empty-week posterior from the drift.
+Standard library only; fully deterministic.
 """
 
 import json
 import math
 import os
-import random
 import statistics
 
 # --------------------------------------------------------------------------
@@ -66,8 +65,8 @@ RANK_W = [1.0 / math.log2(i + 2) for i in range(10)]
 IDEAL = [0.0]
 for _w in RANK_W:
     IDEAL.append(IDEAL[-1] + _w)
-SIM_DRAWS = 3000
-SIM_SEED = 20261204
+ELIGIBLE_LIMIT = 25000
+BREAKOUT_TARGET = 100000
 
 
 def sigmoid(z):
@@ -146,7 +145,7 @@ def platform_drift(games):
             d = [max(as_float(x, 0.0), 0.0) for x in raw]
             s = slope_log(d)
             slopes.append(s)
-            if as_float(g.get("visits"), 0.0) >= 25000:
+            if as_float(g.get("visits"), 0.0) >= ELIGIBLE_LIMIT:
                 established.append(s)
     if len(established) >= 5:
         return statistics.median(established)
@@ -158,7 +157,7 @@ def platform_drift(games):
 def eligible_drift(games, drift):
     slopes = []
     for g in games:
-        if as_float(g.get("visits"), 0.0) < 25000:
+        if as_float(g.get("visits"), 0.0) < ELIGIBLE_LIMIT:
             h, _age = daily_series(g)
             if len(h) >= 5:
                 slopes.append(slope_log(winsorize(h)))
@@ -175,7 +174,7 @@ def game_features(game, drift, edrift, eq75):
     sess_raw = game.get("avg_session_min", 10.0)
     sess = as_float(sess_raw, 10.0) if sess_raw else 10.0
     nh = len(h)
-    need = max(100000.0 - visits, 1.0)
+    need = max(float(BREAKOUT_TARGET) - visits, 1.0)
     need_day = need / 30.0
     w = winsorize(h) if nh else [0.0]
     l3 = mean(w[-3:]) if nh else 0.0
@@ -311,40 +310,67 @@ def empty_posterior(drift):
 
 
 def choose_length(probs, q_empty):
+    # Exact expected bounty points for each list length under independent
+    # breakout probabilities: enumerate hit subsets of the top 10 and fold
+    # in the tail breakout-count distribution (capped at 10).
     if not probs:
         return 0
-    rng = random.Random(SIM_SEED)
-    draw = rng.random
-    top_w = RANK_W
-    n_top = min(10, len(probs))
-    tcounts = []
-    prefixes = []
-    for _ in range(SIM_DRAWS):
-        tcount = 0
-        gain = 0.0
-        prefix = [0.0]
-        for i, p in enumerate(probs):
-            if draw() < p:
-                tcount += 1
-                if i < n_top:
-                    gain += top_w[i]
-            if i < n_top:
-                prefix.append(gain)
-        tcounts.append(tcount)
-        prefixes.append(prefix)
+    top = probs[:10]
+    m = len(top)
+    tail_dist = [0.0] * 11
+    tail_dist[0] = 1.0
+    for p in probs[10:]:
+        nxt = [0.0] * 11
+        for k in range(11):
+            if tail_dist[k] == 0.0:
+                continue
+            if k < 10:
+                nxt[k] += tail_dist[k] * (1.0 - p)
+                nxt[k + 1] += tail_dist[k] * p
+            else:
+                nxt[10] += tail_dist[k]
+        tail_dist = nxt
+    # subset table: (probability, hits in top, gains per length 1..m)
+    subsets = []
+    for mask in range(1 << m):
+        prob = 1.0
+        hits = 0
+        gains = [0.0] * (m + 1)
+        run = 0.0
+        for i in range(m):
+            if mask & (1 << i):
+                prob *= top[i]
+                hits += 1
+                run += RANK_W[i]
+            else:
+                prob *= 1.0 - top[i]
+            gains[i + 1] = run
+        subsets.append((prob, hits, gains))
+    p_none = 1.0
+    for p in probs:
+        p_none *= 1.0 - p
+    p_nz = 1.0 - p_none
     best_len = 0
     best_val = q_empty * 5.0
-    nz = [k for k in range(SIM_DRAWS) if tcounts[k] >= 1]
-    if not nz:
+    if p_nz <= 0:
         return 0
-    for length in range(1, 11):
+    for length in range(1, m + 1):
         total = 0.0
-        for k in nz:
-            tc = tcounts[k]
-            n = length if length >= tc else (tc if tc <= 10 else 10)
-            score = prefixes[k][length] / IDEAL[n]
-            total += 6.0 * ((score >= 0.2) + (score >= 0.4) + (score >= 0.6)) / 3.0
-        val = (1.0 - q_empty) * total / len(nz)
+        for prob, hits, gains in subsets:
+            if prob == 0.0:
+                continue
+            gain = gains[length]
+            for k in range(11):
+                pk = tail_dist[k]
+                if pk == 0.0 or (hits == 0 and k == 0):
+                    continue
+                tc = hits + k
+                if tc > 10:
+                    tc = 10
+                n = length if length >= tc else tc
+                score = gain / IDEAL[n]
+                total += prob * pk * 2.0 * ((score >= 0.2) + (score >= 0.4) + (score >= 0.6))
+        val = (1.0 - q_empty) * total / p_nz
         if val > best_val + 1e-12:
             best_val = val
             best_len = length
@@ -366,7 +392,7 @@ def solve_snapshot(snapshot):
         if not isinstance(gid, str) or gid in seen:
             continue
         seen.add(gid)
-        if as_float(g.get("visits"), 25000.0) >= 25000:
+        if as_float(g.get("visits"), float(ELIGIBLE_LIMIT)) >= ELIGIBLE_LIMIT:
             continue
         f = game_features(g, drift, edrift, eq75)
         scored.append((gid, breakout_prob(f)))

@@ -217,3 +217,82 @@ def game_features(game, drift, edrift, eq75):
         "drift": drift, "edrift": edrift, "eq75": eq75,
     }
     return f
+
+
+def project_x(f, stall=False):
+    ad, bd, log_h0, h1, h2, e0, e1, e2, yw, kex = THETA
+    zfav = (f["lfav"] - ZF[0]) / ZF[1]
+    zsess = (f["lsess"] - ZS[0]) / ZS[1]
+    s = 0.5 * (zfav + zsess)
+    drift = f["drift"]
+    drift_f = ad * drift + bd
+    excess_obs = min(max(f["b_s"] - drift, -0.08), 0.32)
+    excess_launch = e0 + e1 * s + e2 * drift * 20.0
+    if f["nh"] <= 2:
+        excess = excess_launch
+    elif f["nh"] <= 4:
+        excess = (1.0 - yw) * excess_obs + yw * excess_launch
+    else:
+        excess = excess_obs
+    excess = excess * (1.0 + kex * drift)
+    l0 = f["l3"] * math.exp(min(max(f["b_s"], -0.10), 0.35))
+    spike = f["jpen"] > 0.35
+    if spike:
+        excess = min(excess, 0.0)
+        l0 = f["base_med"] * math.exp(drift_f)
+    if stall:
+        if not spike:
+            excess = excess * SPAR[0] + SPAR[1]
+        half_life = math.exp(SPAR[2])
+    else:
+        half_life = min(max(math.exp(log_h0 + h1 * s + h2 * drift * 20.0), 4.0), 60.0)
+    proj = 0.0
+    for t in range(1, 31):
+        cum = drift_f * t + excess * half_life * (1.0 - math.exp(-t / half_life))
+        if cum > 4.6:
+            cum = 4.6
+        proj += l0 * math.exp(max(-20.0, min(12.0, cum)))
+    return math.log(max(proj, 1e-9) / f["need"]), s
+
+
+def dot(weights, xs):
+    total = 0.0
+    for w, x in zip(weights, xs):
+        total += w * x
+    return total
+
+
+def mech_prob(f, x, zfav, zsess):
+    drift20 = f["drift"] * 20.0
+    xs = (1.0, x, zfav, zsess, f["jpen"], f["jpen2"], f["ageh"],
+          f["launch"], f["young"], drift20, f["ll3"], f["spen"],
+          f["launch"] * x, f["young"] * x, x * drift20,
+          f["fade"] * 5.0, f["b6_s"] * 5.0,
+          f["edrift"] * 20.0, f["eq75"] * 20.0)
+    return sigmoid(dot(W_MECH, xs))
+
+
+def breakout_prob(f):
+    zfav = (f["lfav"] - ZF[0]) / ZF[1]
+    zsess = (f["lsess"] - ZS[0]) / ZS[1]
+    x_a, s = project_x(f, stall=False)
+    x_b, _s = project_x(f, stall=True)
+    p_a = mech_prob(f, x_a, zfav, zsess)
+    p_b = mech_prob(f, x_b, zfav, zsess)
+    drift20 = f["drift"] * 20.0
+    z_sustain = (1.0, s, drift20, min(f["nh"], 14) / 14.0,
+                 f["b_s"] * 5.0, f["ll3"], max(0.0, f["ll3"] + 0.5))
+    pi = sigmoid(dot(Q_SUSTAIN, z_sustain))
+    p_mech = pi * p_a + (1.0 - pi) * p_b
+    if f["nh"] >= 5:
+        p_late = sigmoid(LATE[0] + LATE[1] * drift20
+                         + LATE[2] * f["ageh"] + LATE[3] * f["ll3"])
+        p_mech = 1.0 - (1.0 - p_mech) * (1.0 - p_late)
+    xs_pure = (1.0, f["ll3"], f["b_s"] * 5.0, f["b6_s"] * 5.0,
+               f["b3_s"] * 5.0, f["r"], zfav, zsess, f["jpen"],
+               f["jpen2"], f["ageh"], f["launch"], f["young"], drift20,
+               f["lb"], f["spen"], f["fade"] * 5.0,
+               f["ll3"] * f["b_s"] * 5.0, f["launch"] * f["ll3"],
+               f["young"] * f["b_s"] * 5.0)
+    p_pure = sigmoid(dot(W_PURE, xs_pure))
+    return BLEND_MECH * p_mech + (1.0 - BLEND_MECH) * p_pure

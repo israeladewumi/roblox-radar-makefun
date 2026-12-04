@@ -244,6 +244,40 @@ def game_features(g, drift):
             s = drift_slope + (s - drift_slope) * decay
         f["proj_" + tag] = math.log(max((visits + tot) / 100000.0, 1e-6))
     f["proj_gap"] = f["proj_p30"] - f["proj_p15"]
+    # Mechanistic margin features: the constant log-slope that would just
+    # break out from the current level, and our slope's margin over it.
+    rate = max(lvl3, 0.3)
+    target = max(100000.0 - visits, 1.0)
+
+    def proj_sum(s):
+        return rate * sum(math.exp(s * t) for t in range(1, 31))
+
+    lo, hi = -0.3, 0.6
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if proj_sum(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    s_req = 0.5 * (lo + hi)
+    f["slope_req"] = s_req
+    f["slope_margin"] = f["slope_rec"] - s_req
+    f["slope_margin_clean"] = f["clean_slope_rec"] - s_req
+    f["slope_margin_x_stay"] = f["slope_margin"] * f["stay"]
+    f["proj_x_stay"] = f["proj_p30"] * f["stay"]
+    f["proj_x_drift"] = f["proj_p30"] * drift
+    f["launch_x_stay"] = f["log_launch_lvl"] * f["stay"]
+    f["young_x_stay"] = f["young"] * f["stay"]
+    launch_lvl = sum(nz_vals[:3]) / min(3, len(nz_vals)) if nz_vals else 0.0
+    rec_nz = sum(nz_vals[-3:]) / min(3, len(nz_vals)) if nz_vals else 0.0
+    f["launch_vel"] = math.log(max(launch_lvl, 0.3) / need) if nz_vals else -6.0
+    f["rec_vel"] = math.log(max(rec_nz, 0.3) / need) if nz_vals else -6.0
+    if len(nz_vals) >= 2:
+        ws = [math.exp((i - 13) / 5.0) for i in nz_idx]
+        f["slope_wrec"] = wls_slope(nz_idx, [math.log(v) for v in nz_vals], ws)
+    else:
+        f["slope_wrec"] = 0.0
+    f["margin_wrec"] = f["slope_wrec"] - s_req
     return f
 
 

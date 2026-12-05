@@ -10,18 +10,24 @@ of at most 10 eligible game ids (visits < 25,000) to `/output/<id>.out`.
 
 ## Approach
 
-- Per-game features (~87): nonzero log-trend slopes (full window, recent,
-  early, weighted), fit quality (R², residuals, max single-day jump, spike
-  share), a shrinkage-adjusted "clean slope", mechanistic 30-day growth
-  projections and the number of days of continued growth needed to reach
-  100k visits, staying-power signals (favorites share, session length),
-  launch-age interactions, within-snapshot percentiles, and platform drift
-  measured from established games.
-- Two fitted models are blended in logit space with a quadratic calibration:
-  a ridge regression on log final visits (converted to a breakout
-  probability through its out-of-fold residual scale) and a ridge logistic
-  regression on the breakout label. All weights are typed literals in
-  `main.py`; training was done offline on the 12 public practice snapshots.
+- Per-game features (99): nonzero log-trend slopes (full window, recent,
+  early, weighted, last-3), fit quality (R², residuals, max single-day jump,
+  spike share), shrinkage-adjusted "clean slopes" and a sustained
+  min(early, recent) slope, mechanistic 30-day growth projections
+  (closed-form, including duration-limited and drift-adjusted variants) and
+  the number of days of continued growth needed to reach 100k visits,
+  staying-power signals (favorites share, session length, and their
+  interactions with growth duration), launch-age features (first-day level,
+  launch fades, age-1/age-2 interactions), within-snapshot percentiles, and
+  platform drift measured from established games.
+- Two fitted models are blended in logit space with a quadratic calibration
+  fitted on inner out-of-fold predictions, with separate residual scales and
+  intercepts for launch, clean-grower, and other games: a ridge regression
+  on log final visits (converted to a breakout probability through its
+  out-of-fold residual scale) and a ridge logistic regression on the
+  breakout label with the positive class upweighted. All weights are typed
+  literals in `main.py`; training was done offline on the 12 public
+  practice snapshots.
 - List choice maximises expected hidden points exactly: for each candidate
   list length (a prefix of the probability ranking) it enumerates hit
   patterns over the list, convolves them with a Poisson-binomial distribution
@@ -36,7 +42,11 @@ of at most 10 eligible game ids (visits < 25,000) to `/output/<id>.out`.
 
 Every fold refits features → models → calibration → list choice.
 
-- Per-case LOSO scores: p01 0.469, p02 0.469, p03 0.765, p04 0.553,
-  p05 0.645, p06 0.637, p07 0.798, p08 0.870, p09 0.890, p10–p12 1.000
-- Bars: 27/30; mean score 0.758; estimated hidden points ≈ 90/100
+- Per-case LOSO scores: p01 0.613, p02 0.469, p03 0.765, p04 0.553,
+  p05 0.624, p06 0.637, p07 0.798, p08 0.936, p09 0.851, p10–p12 1.000
+- Bars: 28/30; mean score 0.771; estimated hidden points ≈ 94/100
+- Second CV (stratified 3-fold snapshot splits, 3 seeds): bars 27/30,
+  25/30, 26/30; estimated hidden points 92, 86, 90. A leave-one-kind-out
+  stress test (train on 3 week kinds, test on the held-out kind) gives
+  21/30 bars and ≈70 estimated points.
 - Dev set (13 public examples): 100/100
